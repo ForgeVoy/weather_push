@@ -11,6 +11,12 @@ USERS 里 style:
 在测试号「模板消息接口」分别新增/修改模板，字段名须与代码里一致。
 模板正文见 friend_template.txt（朋友）、lp_template.txt（情侣）。
 调试时可加 --dry-run；校验：python check_template_assign.py [--friend|--lp]
+
+定时推送（GitHub Actions）：
+  PUSH_STATE_DIR      记录「今日已推送」的目录；设置后同一人一天只收一条
+  PUSH_WAIT_UNTIL     等到这个北京时间（HH:MM）再发，如 08:00
+  PUSH_WAIT_MAX_MINUTES  最多等待的分钟数，默认 20
+  --wait-until HH:MM  同 PUSH_WAIT_UNTIL；--force 无视记录强制重发
 """
 
 import calendar
@@ -26,6 +32,30 @@ import urllib.parse
 
 # 国内网络访问 Open-Meteo 常超时；auto=先 Open-Meteo，失败再用 wttr.in
 WEATHER_PROVIDER = os.environ.get("WEATHER_PROVIDER", "auto").strip().lower()
+
+# ---------------------------------------------------------------
+# 定时相关（GitHub Actions 用；本地直接运行不设置这些变量即可）
+# ---------------------------------------------------------------
+# 北京时间固定 UTC+8，定时逻辑一律用它，不依赖运行机器的时区
+CN_TZ = datetime.timezone(datetime.timedelta(hours=8), name="Asia/Shanghai")
+
+# 记录「谁今天已经推送过」的目录：设置后，同一人一天只推一次，
+# 定时任务多排几个补跑时刻也不会重复发送；不设置则每次运行都推送
+PUSH_STATE_DIR = os.environ.get("PUSH_STATE_DIR", "").strip()
+
+# 推送前等到这个北京时间（HH:MM）再发，避免整点触发被 GitHub 排队拖慢
+PUSH_WAIT_UNTIL = os.environ.get("PUSH_WAIT_UNTIL", "").strip()
+
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+# 最多等待的分钟数：触发时间比 PUSH_WAIT_UNTIL 早太多时不干等，直接推送
+PUSH_WAIT_MAX_MINUTES = _env_int("PUSH_WAIT_MAX_MINUTES", 20)
 
 # ====== 配置区 ======
 # 本地：直接改下面常量，无需设置环境变量
@@ -792,19 +822,26 @@ def build_template_data(d, user):
 
 # 公众号模板消息（测试号实测）：
 # - 正文首尾约裁 WECHAT_STRIP_LINES 行，用 pad1..pad4 占位（上下各 2 行）；
-# - loc / 旁白并入 vibe；单字段 ≤20 字，总长约 ≤200 字。
-# - 避免 Android 对 📍💧 显示异常；与模板内 🌅📖 等同批常见 emoji
-WX_ICON_LOC = "🏙️"
+# - 单字段 ≤20 字，总长约 ≤200 字。
+# - 安卓端图标兼容：只用单码点、默认彩色、Unicode 6.0 前后的常见 emoji
+#   （与 🌅📖💕🎂💬💌 同批）；📍💧 在安卓上不显示，勿用；
+#   🧥 是 2017 年新增的，旧安卓没有字形 → 改用 👕；
+#   🏙️ 和不带变体选择符的 🌡 在安卓上可能显示成黑白线条 → 改用 🌆 和 🌡️。
+# - 图标写在微信后台的模板正文里：改这里的图标后，必须把对应 template.txt
+#   全文粘贴到测试号后台「模板消息接口」，否则不会生效。
+WX_ICON_LOC = "🌆"
 WX_ICON_RAIN = "☔"
+WX_ICON_TEMP = "🌡️"
+WX_ICON_TIP = "👕"
 
 FRIEND_TEMPLATE_RENDER = (
     "{pad1}\n"
     "{pad2}\n"
     f"{WX_ICON_LOC}{{loc}}\n"
     f"☁️ {{weather}} · {WX_ICON_RAIN} {{rain}}\n"
-    "🌡 {min_temperature}～{max_temperature}\n"
-    "🌅 {sun}\n"
-    "🧥 {tip}\n"
+    f"{WX_ICON_TEMP} {{min_temperature}}～{{max_temperature}}\n"
+    f"🌅 {{sun}}\n"
+    f"{WX_ICON_TIP} {{tip}}\n"
     "📖 {quote}\n"
     "🍃 {vibe}\n"
     "{pad3}\n"
@@ -816,9 +853,9 @@ FRIEND_TEMPLATE_WX = (
     "{{pad2.DATA}}\n"
     f"{WX_ICON_LOC}{{{{loc.DATA}}}}\n"
     f"☁️ {{{{weather.DATA}}}} · {WX_ICON_RAIN} {{{{rain.DATA}}}}\n"
-    "🌡 {{min_temperature.DATA}}～{{max_temperature.DATA}}\n"
-    "🌅 {{sun.DATA}}\n"
-    "🧥 {{tip.DATA}}\n"
+    f"{WX_ICON_TEMP} {{{{min_temperature.DATA}}}}～{{{{max_temperature.DATA}}}}\n"
+    f"🌅 {{{{sun.DATA}}}}\n"
+    f"{WX_ICON_TIP} {{{{tip.DATA}}}}\n"
     "📖 {{quote.DATA}}\n"
     "🍃 {{vibe.DATA}}\n"
     "{{pad3.DATA}}\n"
@@ -844,7 +881,7 @@ ROMANTIC_TEMPLATE_RENDER = (
     "{pad2}\n"
     f"{WX_ICON_LOC}{{loc}}\n"
     "☁️ {weather}\n"
-    "🌡 {min_temperature}～{max_temperature}\n"
+    f"{WX_ICON_TEMP} {{min_temperature}}～{{max_temperature}}\n"
     "💕 {heart}\n"
     "🎂 {birthday1}\n"
     "💬 {note_ch}\n"
@@ -857,7 +894,7 @@ LP_TEMPLATE_WX = (
     "{{pad2.DATA}}\n"
     f"{WX_ICON_LOC}{{{{loc.DATA}}}}\n"
     "☁️ {{weather.DATA}}\n"
-    "🌡 {{min_temperature.DATA}}～{{max_temperature.DATA}}\n"
+    f"{WX_ICON_TEMP} {{{{min_temperature.DATA}}}}～{{{{max_temperature.DATA}}}}\n"
     "💕 {{heart.DATA}}\n"
     "🎂 {{birthday1.DATA}}\n"
     "💬 {{note_ch.DATA}}\n"
@@ -1043,6 +1080,116 @@ def push_one(token, user, data):
     return ok, result, token
 
 
+def now_cn():
+    return datetime.datetime.now(CN_TZ)
+
+
+def wait_arg_from_argv():
+    """命令行 --wait-until HH:MM 优先于环境变量 PUSH_WAIT_UNTIL。"""
+    if "--wait-until" in sys.argv:
+        i = sys.argv.index("--wait-until")
+        return sys.argv[i + 1].strip() if i + 1 < len(sys.argv) else ""
+    return PUSH_WAIT_UNTIL
+
+
+def wait_until_cn(hhmm, max_minutes=PUSH_WAIT_MAX_MINUTES):
+    """等到北京时间 hh:mm 再继续；已过点或没配置就不等。"""
+    hhmm = str(hhmm or "").strip()
+    if not hhmm:
+        return
+    try:
+        hour, minute = (int(x) for x in hhmm.split(":"))
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError
+    except ValueError:
+        print(f"⚠️ wait-until 应为 HH:MM 格式，收到 {hhmm!r}，不等待")
+        return
+
+    now = now_cn()
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    remaining = (target - now).total_seconds()
+    if remaining <= 0:
+        print(f"已过北京时间 {hhmm}，立即推送")
+        return
+    if remaining > max_minutes * 60:
+        print(f"⚠️ 距北京时间 {hhmm} 还有 {remaining / 60:.0f} 分钟，"
+              f"超过上限 {max_minutes} 分钟，不等待直接推送")
+        return
+
+    print(f"⏳ 等到北京时间 {hhmm} 再推送（约 {remaining / 60:.1f} 分钟）")
+    left = remaining
+    while left > 0:
+        time.sleep(min(left, 15))
+        left = (target - now_cn()).total_seconds()
+    print(f"北京时间 {now_cn():%H:%M:%S}，开始推送")
+
+
+def state_path():
+    return os.path.join(PUSH_STATE_DIR, "sent.json")
+
+
+def load_sent_state():
+    """读取已推送记录 {openid: 日期}；未启用或文件不存在时为空。"""
+    if not PUSH_STATE_DIR:
+        return {}
+    try:
+        with open(state_path(), encoding="utf-8") as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        print(f"⚠️ 读取推送记录失败，按今天未推送处理：{e}")
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def mark_sent(state, openid, today):
+    """记下某人今天已推送，并立刻落盘（中途失败也不丢已成功的进度）。"""
+    state[openid] = today
+    if not PUSH_STATE_DIR:
+        return
+    try:
+        os.makedirs(PUSH_STATE_DIR, exist_ok=True)
+        with open(state_path(), "w", encoding="utf-8") as f:
+            json.dump({k: v for k, v in state.items() if v == today}, f,
+                      ensure_ascii=False, indent=1)
+    except OSError as e:
+        print(f"⚠️ 写入推送记录失败，之后的补跑可能重复发送：{e}")
+
+
+def backend_template_mismatch(token):
+    """微信后台模板正文与代码不一致的模板名。
+
+    图标和版式存在微信后台的模板里，改代码不会自动同步，这里只提醒不阻断。
+    """
+    url = ("https://api.weixin.qq.com/cgi-bin/template/get_all_private_template"
+           f"?access_token={token}")
+    try:
+        r = http_json(url, timeout=15, retries=1)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        print(f"⚠️ 读取微信后台模板失败，跳过一致性检查：{e}")
+        return []
+    norm = lambda s: str(s or "").replace("\r\n", "\n").strip()
+    if r.get("errcode"):
+        print(f"⚠️ 读取微信后台模板失败 [{r.get('errcode')} {r.get('errmsg', '')}]，跳过一致性检查")
+        return []
+    backend = {
+        t.get("template_id"): (t.get("title") or "未命名模板", norm(t.get("content")))
+        for t in r.get("template_list") or []
+    }
+    expected = [
+        (Other_template_id, "朋友模板，对应 friend_template.txt", FRIEND_TEMPLATE_WX),
+        (Lp_template_id, "情侣模板，对应 lp_template.txt", LP_TEMPLATE_WX),
+    ]
+    mismatched = []
+    for tid, name, tpl in expected:
+        if tid not in backend:
+            mismatched.append(f"后台未找到{name}")
+        elif backend[tid][1] != norm(tpl):
+            mismatched.append(f"「{backend[tid][0]}」与代码不一致（{name}）")
+    return mismatched
+
+
 def dry_run():
     """只组装内容并打印，不发送。改完模板先用它自检。"""
     weather_cache = {}
@@ -1106,11 +1253,31 @@ def main():
                 print(f"用户「{user['name']}」为 romantic，请填写 marriage_date")
                 return
 
+    # --force：无视「今日已推送」记录，手动补发时用
+    today = now_cn().date().isoformat()
+    sent = {} if "--force" in sys.argv else load_sent_state()
+    pending = [u for u in USERS if sent.get(u["openid"]) != today]
+    done_count = len(USERS) - len(pending)
+    if done_count:
+        print(f"{today} 已推送 {done_count} 人，跳过")
+    if not pending:
+        print(f"\n今天所有人都已推送过，本次不再发送")
+        return
+    if PUSH_STATE_DIR:
+        os.makedirs(PUSH_STATE_DIR, exist_ok=True)
+
     token = get_access_token(APP_ID, APP_SECRET)
+
+    for msg in backend_template_mismatch(token):
+        print(f"⚠️ 微信后台模板{msg}：图标和版式以后台为准，"
+              f"请把对应的 template.txt 全文粘贴到测试号后台")
+
+    wait_until_cn(wait_arg_from_argv())
+
     weather_cache = {}
     ok_count, fail_count = 0, 0
 
-    for user in USERS:
+    for user in pending:
         key = (user["lat"], user["lon"])
         try:
             if key not in weather_cache:
@@ -1139,6 +1306,7 @@ def main():
 
         if ok:
             ok_count += 1
+            mark_sent(sent, user["openid"], today)
             print(f"✅ {user['name']}（{user['city']}）推送成功")
         else:
             fail_count += 1
@@ -1146,7 +1314,8 @@ def main():
             print(f"❌ {user['name']}（{user['city']}）推送失败 "
                   f"[{err} {result.get('errmsg', '')}] {WX_ERR_CN.get(err, '')}")
 
-    print(f"\n完成：成功 {ok_count} 人，失败 {fail_count} 人")
+    skipped = f"，今日已推送跳过 {done_count} 人" if done_count else ""
+    print(f"\n完成：成功 {ok_count} 人，失败 {fail_count} 人{skipped}")
 
 
 if __name__ == "__main__":

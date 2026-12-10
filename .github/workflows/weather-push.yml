@@ -3,9 +3,29 @@
 name: Daily Weather Push
 
 on:
-  # 定时：按 IANA 时区写本地时间，避免 UTC 手算成 13:00 等偏差（勿写 0 5 * * * 以为是 8 点）
+  # 定时（IANA 时区，北京时间）。
+  #
+  # GitHub 的定时是「尽力触发」：整点是全网最拥堵的时刻，UTC 00:00（= 北京 08:00）
+  # 又叠加了大批每日任务，写 "0 8 * * *" 会排队几十分钟到几小时，到达时间每天不同。
+  #
+  # 因此错开整点，分两步保证「08:00 准时」：
+  #   1. 07:52 / 07:58 先启动，脚本内等到 08:00:00 再发送（PUSH_WAIT_UNTIL）；
+  #   2. 之后每隔一段时间再排一个补跑时刻。谁先到谁发送，
+  #      其余运行读到「今天已推送」记录后自动跳过，不会重复推送。
   schedule:
-    - cron: "0 8 * * *"
+    - cron: "52 7 * * *"
+      timezone: "Asia/Shanghai"
+    - cron: "58 7 * * *"
+      timezone: "Asia/Shanghai"
+    - cron: "6 8 * * *"
+      timezone: "Asia/Shanghai"
+    - cron: "17 8 * * *"
+      timezone: "Asia/Shanghai"
+    - cron: "31 8 * * *"
+      timezone: "Asia/Shanghai"
+    - cron: "48 8 * * *"
+      timezone: "Asia/Shanghai"
+    - cron: "9 9 * * *"
       timezone: "Asia/Shanghai"
   # 在 GitHub 网页 Actions 页可手动点 Run workflow
   workflow_dispatch:
@@ -23,10 +43,24 @@ on:
         required: false
         default: false
         type: boolean
+      force:
+        description: "今天已推送也再发一次（仅 mp 模式）"
+        required: false
+        default: false
+        type: boolean
+
+# 同一时间只允许一个推送在跑：后来者排队，等前一个结束后再判断「今天发过没有」
+concurrency:
+  group: weather-push
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   push:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       TZ: Asia/Shanghai
     # 定时任务只会在仓库默认分支上执行（一般为 main / master）
@@ -39,21 +73,44 @@ jobs:
         with:
           python-version: "3.12"
 
+      # 「今日已推送」记录放在缓存里，各次运行之间共享
+      - name: Restore push state
+        id: state
+        uses: actions/cache/restore@v4
+        with:
+          path: .push-state
+          key: weather-push-state-${{ github.run_id }}
+          restore-keys: weather-push-state-
+
       - name: Push via 测试号 (weather_push_mp.py)
         if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'mp')
         env:
           WECHAT_APP_ID: ${{ secrets.WECHAT_APP_ID }}
           WECHAT_APP_SECRET: ${{ secrets.WECHAT_APP_SECRET }}
+          PUSH_STATE_DIR: ${{ github.workspace }}/.push-state
+          PUSH_WAIT_UNTIL: "08:00"
+          PUSH_WAIT_MAX_MINUTES: "20"
         run: |
           if [ -z "$WECHAT_APP_ID" ] || [ -z "$WECHAT_APP_SECRET" ]; then
             echo "::error::请在仓库 Settings → Secrets and variables → Actions 中配置 WECHAT_APP_ID 与 WECHAT_APP_SECRET"
             exit 1
           fi
+          mkdir -p "$PUSH_STATE_DIR"
           ARGS=""
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
             ARGS="--dry-run"
           fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force }}" = "true" ]; then
+            ARGS="$ARGS --force"
+          fi
           python weather_push_mp.py $ARGS
+
+      - name: Save push state
+        if: always() && steps.push.outcome != 'skipped'
+        uses: actions/cache/save@v4
+        with:
+          path: .push-state
+          key: ${{ steps.state.outputs.cache-primary-key }}
 
       - name: Push via Server酱 (weather_push.py)
         if: github.event_name == 'workflow_dispatch' && inputs.mode == 'sct'
